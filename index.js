@@ -16,24 +16,23 @@ const { useFirestoreAuthState } = require('./firestoreAuthState');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = (process.env.API_KEY || '').trim();
 const AUTH_FOLDER = path.join(__dirname, 'auth_info');
-const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 დღე ქეში
-const MIN_REQUEST_GAP_MS = 1500; // ანტი-ბან 1.5 წამიანი ინტერვალი
+const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const MIN_REQUEST_GAP_MS = 1500;
 
-// Firebase Admin ინიციალიზაცია (თუ FIREBASE_SERVICE_ACCOUNT_JSON მითითებულია)
 let db = null;
 if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
   try {
     const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
     admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
     db = admin.firestore();
-    console.log('✅ Firebase Firestore დაკავშირებულია (სესია და ქეში დაცულია)');
+    console.log('✅ Firebase Firestore დაკავშირებულია');
   } catch (e) {
-    console.error('⚠️ FIREBASE_SERVICE_ACCOUNT_JSON პარსინგის შეცდომა:', e.message);
+    console.error('⚠️ FIREBASE_SERVICE_ACCOUNT_JSON შეცდომა:', e.message);
   }
 }
 
@@ -42,20 +41,15 @@ let latestQR = null;
 let isConnected = false;
 let clearAuthFn = null;
 let lastLookupTs = 0;
-const memoryCache = new Map(); // phone -> { dataUrl, updatedAt }
+const memoryCache = new Map();
 
-// ქართული ნომრების ავტო-ნორმალიზაცია (599123456 -> 995599123456)
 function normalizePhone(raw) {
   let digits = String(raw || '').replace(/\D/g, '');
-  if (digits.length === 9 && digits.startsWith('5')) {
-    digits = '995' + digits;
-  } else if (digits.length === 10 && digits.startsWith('05')) {
-    digits = '995' + digits.slice(1);
-  }
+  if (digits.length === 9 && digits.startsWith('5')) digits = '995' + digits;
+  else if (digits.length === 10 && digits.startsWith('05')) digits = '995' + digits.slice(1);
   return digits;
 }
 
-// API_KEY დაცვა (იცავს /avatar, /qr და /logout-ს)
 function checkApiKey(req, res, next) {
   if (!API_KEY) return next();
   const provided = req.headers['x-api-key'] || req.query.key;
@@ -91,9 +85,7 @@ async function getCachedAvatar(phone) {
 async function saveCachedAvatar(phone, dataUrl) {
   const entry = { dataUrl: dataUrl || null, updatedAt: Date.now() };
   memoryCache.set(phone, entry);
-  if (db) {
-    await db.collection('wa_avatar_cache').doc(phone).set(entry);
-  }
+  if (db) await db.collection('wa_avatar_cache').doc(phone).set(entry);
 }
 
 async function downloadAsDataUrl(url) {
@@ -134,125 +126,159 @@ async function connectToWhatsApp() {
     });
 
     sock.ev.on('creds.update', saveCreds);
-
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
-
-      if (qr) {
-        latestQR = qr;
-        isConnected = false;
-        console.log('📲 ახალი QR კოდი მზადაა /qr გვერდზე');
-      }
-
-      if (connection === 'open') {
-        isConnected = true;
-        latestQR = null;
-        console.log('✅ WhatsApp წარმატებით დაუკავშირდა!');
-      }
-
+      if (qr) { latestQR = qr; isConnected = false; }
+      if (connection === 'open') { isConnected = true; latestQR = null; console.log('✅ WhatsApp დაუკავშირდა!'); }
       if (connection === 'close') {
         isConnected = false;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-        console.log(`⚠️ კავშირი გაწყდა (${statusCode}). ხელახალი დაკავშირება: ${shouldReconnect}`);
-
-        if (shouldReconnect) {
-          setTimeout(connectToWhatsApp, 3000);
-        } else {
-          if (clearAuthFn) await clearAuthFn();
-          setTimeout(connectToWhatsApp, 2000);
-        }
+        if (shouldReconnect) setTimeout(connectToWhatsApp, 3000);
+        else { if (clearAuthFn) await clearAuthFn(); setTimeout(connectToWhatsApp, 2000); }
       }
     });
   } catch (err) {
-    console.error('დაკავშირების შეცდომა:', err);
+    console.error('WhatsApp შეცდომა:', err);
     setTimeout(connectToWhatsApp, 5000);
   }
 }
 
-// 1. Health check
+// ===== Telegram Helper =====
+async function getTelegramConfig() {
+  if (!db) return null;
+  const snap = await db.collection('config').doc('telegram').get();
+  return snap.exists ? snap.data() : null;
+}
+
+async function sendTelegramMessage(botToken, chatIds, text) {
+  const results = [];
+  for (const chatId of chatIds) {
+    const cleanId = String(chatId || '').trim();
+    if (!cleanId) continue;
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: cleanId, text, parse_mode: 'HTML' })
+    });
+    const data = await resp.json();
+    results.push({ chatId: cleanId, ok: Boolean(data.ok), error: data.description || null });
+  }
+  return results;
+}
+
+function renderTemplate(template, vars = {}) {
+  return String(template || '').replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined && vars[k] !== null && vars[k] !== '' ? String(vars[k]) : '—'));
+}
+
+// ===== Endpoints =====
 app.get('/', (req, res) => {
   res.json({
-    service: 'EkoNails WhatsApp Avatar API',
+    service: 'EkoNails WhatsApp Avatar & Telegram API',
     status: isConnected ? 'connected' : 'disconnected',
     storage: db ? 'firestore' : 'local'
   });
 });
 
-// 2. დაცული QR გვერდი (?key=API_KEY)
 app.get('/qr', checkApiKey, async (req, res) => {
-  if (isConnected) {
-    return res.send('<div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2 style="color:green;">✅ WhatsApp უკვე დაკავშირებულია!</h2><p>სერვერი მზადაა EkoNails-ისთვის.</p></div>');
-  }
-  if (!latestQR) {
-    return res.send('<meta http-equiv="refresh" content="3"><div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2>⏳ QR კოდი იტვირთება...</h2><p>გვერდი ავტომატურად განახლდება 3 წამში.</p></div>');
-  }
-  try {
-    const qrImage = await QRCode.toDataURL(latestQR);
-    res.send(`<meta http-equiv="refresh" content="20"><div style="text-align:center;font-family:sans-serif;margin-top:40px;"><h2>დაასკანერე სარეზერვო WhatsApp-ით</h2><img src="${qrImage}" style="width:280px;height:280px;border:1px solid #ddd;padding:10px;border-radius:12px;" /><p>WhatsApp ➔ <b>Linked Devices</b> ➔ <b>Link a Device</b></p></div>`);
-  } catch (err) {
-    res.status(500).send('QR კოდის გენერაციის შეცდომა');
-  }
+  if (isConnected) return res.send('<div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2 style="color:green;">✅ WhatsApp უკვე დაკავშირებულია!</h2></div>');
+  if (!latestQR) return res.send('<meta http-equiv="refresh" content="3"><div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2>⏳ QR კოდი იტვირთება...</h2></div>');
+  const qrImage = await QRCode.toDataURL(latestQR);
+  res.send(`<meta http-equiv="refresh" content="20"><div style="text-align:center;font-family:sans-serif;margin-top:40px;"><h2>დაასკანერე სარეზერვო WhatsApp-ით</h2><img src="${qrImage}" style="width:280px;height:280px;border:1px solid #ddd;padding:10px;border-radius:12px;" /><p>WhatsApp ➔ <b>Linked Devices</b> ➔ <b>Link a Device</b></p></div>`);
 });
 
-// 3. ავატარის ამოღება Base64 ქეშით (/avatar?phone=599123456)
 app.get('/avatar', checkApiKey, async (req, res) => {
   const cleanPhone = normalizePhone(req.query.phone);
   const forceRefresh = req.query.refresh === '1';
-
-  if (cleanPhone.length < 9) {
-    return res.status(400).json({ success: false, error: 'ტელეფონის ნომერი არასწორია' });
-  }
-
+  if (cleanPhone.length < 9) return res.status(400).json({ success: false, error: 'ტელეფონის ნომერი არასწორია' });
   if (!forceRefresh) {
     const cached = await getCachedAvatar(cleanPhone);
-    if (cached) {
-      return res.json({
-        success: Boolean(cached.dataUrl),
-        phone: cleanPhone,
-        dataUrl: cached.dataUrl,
-        cached: true
-      });
-    }
+    if (cached) return res.json({ success: Boolean(cached.dataUrl), phone: cleanPhone, dataUrl: cached.dataUrl, cached: true });
   }
-
-  if (!isConnected || !sock) {
-    return res.status(503).json({
-      success: false,
-      error: 'WhatsApp არ არის დაკავშირებული. დაასკანერე QR /qr გვერდზე.'
-    });
-  }
-
+  if (!isConnected || !sock) return res.status(503).json({ success: false, error: 'WhatsApp არ არის დაკავშირებული' });
   await waitRateLimit();
-  const jid = `${cleanPhone}@s.whatsapp.net`;
-
   try {
-    const avatarUrl = await sock.profilePictureUrl(jid, 'preview');
+    const avatarUrl = await sock.profilePictureUrl(`${cleanPhone}@s.whatsapp.net`, 'preview');
     const dataUrl = await downloadAsDataUrl(avatarUrl);
     await saveCachedAvatar(cleanPhone, dataUrl);
     return res.json({ success: true, phone: cleanPhone, dataUrl, cached: false });
   } catch (err) {
     await saveCachedAvatar(cleanPhone, null);
-    return res.status(404).json({
-      success: false,
-      phone: cleanPhone,
-      dataUrl: null,
-      error: 'ავატარი დამალულია ან ნომერი არ იძებნება'
-    });
+    return res.status(404).json({ success: false, phone: cleanPhone, dataUrl: null, error: 'ავატარი დამალულია ან ვერ მოიძებნა' });
   }
 });
 
-// 4. სესიიდან გამოსვლა
 app.post('/logout', checkApiKey, async (req, res) => {
   try {
     if (sock) await sock.logout();
-    res.json({ success: true, message: 'სესია გაუქმდა. ახალი QR მალე გამოჩნდება /qr-ზე.' });
+    res.json({ success: true, message: 'სესია გაუქმდა' });
   } catch (err) {
     res.status(500).json({ success: false, error: 'გამოსვლის შეცდომა' });
   }
 });
 
+// 1. საჯარო შეტყობინება საიტიდან (ტოკენს კითხულობს Firestore-დან — ბრაუზერში არ ჩანს!)
+app.post('/telegram/notify', async (req, res) => {
+  try {
+    const { event = 'new_booking', vars = {} } = req.body || {};
+    const cfg = await getTelegramConfig();
+    if (!cfg || !cfg.enabled || !cfg.botToken || !Array.isArray(cfg.chatIds) || cfg.chatIds.length === 0) {
+      return res.json({ success: false, skipped: true, reason: 'Telegram გამორთულია ან არ არის დაკონფიგურირებული' });
+    }
+    if (cfg.events && cfg.events[event] === false) {
+      return res.json({ success: false, skipped: true, reason: 'ეს მოვლენა გამორთულია' });
+    }
+    const defaultTpl = '💅 <b>ახალი შეკვეთა EkoNails საიტიდან!</b>\n👤 მომხმარებელი: {name}\n📞 ტელეფონი: {phone}\n📍 უბანი/მისამართი: {district} {address}\n✨ სერვისი: {service}\n📅 თარიღი/დრო: {date} {time}\n📝 შენიშვნა: {note}';
+    const text = renderTemplate(cfg.template || defaultTpl, vars);
+    const results = await sendTelegramMessage(cfg.botToken.trim(), cfg.chatIds, text);
+    return res.json({ success: results.some((r) => r.ok), results });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2. ადმინის სატესტო შეტყობინება
+app.post('/telegram/test', checkApiKey, async (req, res) => {
+  try {
+    const cfg = await getTelegramConfig();
+    const botToken = (req.body?.botToken || cfg?.botToken || '').trim();
+    const chatIds = req.body?.chatIds || cfg?.chatIds || [];
+    const text = req.body?.text || '✅ სატესტო შეტყობინება EkoNails ადმინ-პანელიდან! Telegram ბოტი გამართულად მუშაობს.';
+    if (!botToken || !chatIds.length) return res.status(400).json({ success: false, error: 'მიუთითე Bot Token და მინიმუმ 1 Chat ID' });
+    const results = await sendTelegramMessage(botToken, chatIds, text);
+    return res.json({ success: results.some((r) => r.ok), results });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3. Chat ID-ის ავტო-პოვნა (getUpdates)
+app.post('/telegram/detect-chats', checkApiKey, async (req, res) => {
+  try {
+    const cfg = await getTelegramConfig();
+    const botToken = (req.body?.botToken || cfg?.botToken || '').trim();
+    if (!botToken) return res.status(400).json({ success: false, error: 'მიუთითე Bot Token' });
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/getUpdates`);
+    const data = await resp.json();
+    if (!data.ok) return res.status(400).json({ success: false, error: data.description || 'Telegram შეცდომა' });
+    const seen = new Map();
+    for (const u of data.result || []) {
+      const c = u.message?.chat || u.callback_query?.message?.chat;
+      if (c && c.id) {
+        seen.set(String(c.id), {
+          chatId: String(c.id),
+          name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.title || c.username || String(c.id),
+          username: c.username || ''
+        });
+      }
+    }
+    return res.json({ success: true, chats: [...seen.values()] });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.listen(PORT, () => {
-  console.log(`🚀 EkoNails WA Avatar API გაეშვა პორტზე ${PORT}`);
+  console.log(`🚀 EkoNails API გაეშვა პორტზე ${PORT}`);
   connectToWhatsApp();
 });
