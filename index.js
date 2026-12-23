@@ -171,12 +171,43 @@ function renderTemplate(template, vars = {}) {
   return String(template || '').replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined && vars[k] !== null && vars[k] !== '' ? String(vars[k]) : '—'));
 }
 
+// ===== Brevo Transactional Email Helper =====
+async function sendBrevoEmail({ to, subject, html, text }) {
+  const apiKey = (process.env.BREVO_API_KEY || '').trim();
+  const senderEmail = (process.env.BREVO_SENDER_EMAIL || 'sarkmmg@gmail.com').trim();
+  const senderName = (process.env.BREVO_SENDER_NAME || 'ეკოNail').trim();
+  if (!apiKey) throw new Error('BREVO_API_KEY არ არის მითითებული Render-ში');
+
+  const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'api-key': apiKey,
+      accept: 'application/json'
+    },
+    body: JSON.stringify({
+      sender: { name: senderName, email: senderEmail },
+      to: [{ email: String(to).trim() }],
+      subject: String(subject),
+      htmlContent: html || `<div style="font-family:sans-serif;line-height:1.55;color:#222;">${String(text || '').replace(/\n/g, '<br/>')}</div>`,
+      textContent: text || undefined
+    })
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.message || `Brevo HTTP ${resp.status}`);
+  }
+  return data;
+}
+
 // ===== Endpoints =====
 app.get('/', (req, res) => {
   res.json({
-    service: 'EkoNails WhatsApp Avatar & Telegram API',
+    service: 'ეკოNail WhatsApp, Telegram & Brevo Email API',
     status: isConnected ? 'connected' : 'disconnected',
-    storage: db ? 'firestore' : 'local'
+    storage: db ? 'firestore' : 'local',
+    emailConfigured: Boolean((process.env.BREVO_API_KEY || '').trim())
   });
 });
 
@@ -217,7 +248,7 @@ app.post('/logout', checkApiKey, async (req, res) => {
   }
 });
 
-// 1. საჯარო შეტყობინება საიტიდან (ტოკენს კითხულობს Firestore-დან — ბრაუზერში არ ჩანს!)
+// 1. Telegram საჯარო შეტყობინება საიტიდან
 app.post('/telegram/notify', async (req, res) => {
   try {
     const { event = 'new_booking', vars = {} } = req.body || {};
@@ -228,7 +259,7 @@ app.post('/telegram/notify', async (req, res) => {
     if (cfg.events && cfg.events[event] === false) {
       return res.json({ success: false, skipped: true, reason: 'ეს მოვლენა გამორთულია' });
     }
-    const defaultTpl = '💅 <b>ახალი შეკვეთა EkoNails საიტიდან!</b>\n👤 მომხმარებელი: {name}\n📞 ტელეფონი: {phone}\n📍 უბანი/მისამართი: {district} {address}\n✨ სერვისი: {service}\n📅 თარიღი/დრო: {date} {time}\n📝 შენიშვნა: {note}';
+    const defaultTpl = '💅 <b>ახალი შეკვეთა ეკოNail საიტიდან!</b>\n👤 მომხმარებელი: {name}\n📞 ტელეფონი: {phone}\n📍 უბანი/მისამართი: {district} {address}\n✨ სერვისი: {service}\n📅 თარიღი/დრო: {date} {time}\n📝 შენიშვნა: {note}';
     const text = renderTemplate(cfg.template || defaultTpl, vars);
     const results = await sendTelegramMessage(cfg.botToken.trim(), cfg.chatIds, text);
     return res.json({ success: results.some((r) => r.ok), results });
@@ -237,13 +268,13 @@ app.post('/telegram/notify', async (req, res) => {
   }
 });
 
-// 2. ადმინის სატესტო შეტყობინება
+// 2. Telegram ადმინის სატესტო შეტყობინება
 app.post('/telegram/test', checkApiKey, async (req, res) => {
   try {
     const cfg = await getTelegramConfig();
     const botToken = (req.body?.botToken || cfg?.botToken || '').trim();
     const chatIds = req.body?.chatIds || cfg?.chatIds || [];
-    const text = req.body?.text || '✅ სატესტო შეტყობინება EkoNails ადმინ-პანელიდან! Telegram ბოტი გამართულად მუშაობს.';
+    const text = req.body?.text || '✅ სატესტო შეტყობინება ეკოNail ადმინ-პანელიდან! Telegram ბოტი გამართულად მუშაობს.';
     if (!botToken || !chatIds.length) return res.status(400).json({ success: false, error: 'მიუთითე Bot Token და მინიმუმ 1 Chat ID' });
     const results = await sendTelegramMessage(botToken, chatIds, text);
     return res.json({ success: results.some((r) => r.ok), results });
@@ -252,7 +283,7 @@ app.post('/telegram/test', checkApiKey, async (req, res) => {
   }
 });
 
-// 3. Chat ID-ის ავტო-პოვნა (getUpdates)
+// 3. Telegram Chat ID-ის ავტო-პოვნა (getUpdates)
 app.post('/telegram/detect-chats', checkApiKey, async (req, res) => {
   try {
     const cfg = await getTelegramConfig();
@@ -278,7 +309,36 @@ app.post('/telegram/detect-chats', checkApiKey, async (req, res) => {
   }
 });
 
+// 4. Brevo იმეილ-შეტყობინება მომხმარებლისთვის
+app.post('/email/notify', checkApiKey, async (req, res) => {
+  try {
+    const { to, subject, html, text } = req.body || {};
+    if (!to || !subject || (!html && !text)) {
+      return res.status(400).json({ success: false, error: 'სავალდებულოა to, subject და html/text' });
+    }
+    const result = await sendBrevoEmail({ to, subject, html, text });
+    return res.json({ success: true, messageId: result.messageId || null });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 5. Brevo სატესტო იმეილი
+app.post('/email/test', checkApiKey, async (req, res) => {
+  try {
+    const to = req.body?.to || process.env.BREVO_SENDER_EMAIL || 'sarkmmg@gmail.com';
+    const result = await sendBrevoEmail({
+      to,
+      subject: 'ეკოNail — ტესტ შეტყობინება',
+      text: 'ეს არის სატესტო წერილი ეკოNail-ის სერვერიდან. Brevo წარმატებით მუშაობს!'
+    });
+    return res.json({ success: true, to, messageId: result.messageId || null });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.listen(PORT, () => {
-  console.log(`🚀 EkoNails API გაეშვა პორტზე ${PORT}`);
+  console.log(`🚀 ეკოNail API გაეშვა პორტზე ${PORT}`);
   connectToWhatsApp();
 });
