@@ -1,4 +1,6 @@
 require('dotenv').config();
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
 const express = require('express');
 const cors = require('cors');
 const QRCode = require('qrcode');
@@ -66,6 +68,21 @@ async function waitRateLimit() {
   lastLookupTs = Date.now();
 }
 
+async function fetchWithRetry(url, options = {}, retries = 2, delayMs = 1500) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fetch(url, options);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function getCachedAvatar(phone) {
   const mem = memoryCache.get(phone);
   if (mem && Date.now() - mem.updatedAt < CACHE_TTL_MS) return mem;
@@ -89,7 +106,7 @@ async function saveCachedAvatar(phone, dataUrl) {
 }
 
 async function downloadAsDataUrl(url) {
-  const resp = await fetch(url);
+  const resp = await fetchWithRetry(url, {}, 2, 1000);
   if (!resp.ok) throw new Error('Image download failed: ' + resp.status);
   const contentType = resp.headers.get('content-type') || 'image/jpeg';
   const buf = Buffer.from(await resp.arrayBuffer());
@@ -151,16 +168,28 @@ async function getTelegramConfig() {
   return snap.exists ? snap.data() : null;
 }
 
+function extractChatIds(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .map((item) => {
+      if (typeof item === 'object' && item !== null) {
+        if (item.enabled === false) return '';
+        return String(item.chatId || item.id || '').trim();
+      }
+      return String(item || '').trim();
+    })
+    .filter(Boolean);
+}
+
 async function sendTelegramMessage(botToken, chatIds, text) {
   const results = [];
-  for (const chatId of chatIds) {
-    const cleanId = String(chatId || '').trim();
-    if (!cleanId) continue;
-    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+  const ids = extractChatIds(chatIds);
+  for (const cleanId of ids) {
+    const resp = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: cleanId, text, parse_mode: 'HTML' })
-    });
+    }, 2, 1500);
     const data = await resp.json();
     results.push({ chatId: cleanId, ok: Boolean(data.ok), error: data.description || null });
   }
@@ -178,7 +207,7 @@ async function sendBrevoEmail({ to, subject, html, text }) {
   const senderName = (process.env.BREVO_SENDER_NAME || 'ეკოNail').trim();
   if (!apiKey) throw new Error('BREVO_API_KEY არ არის მითითებული Render-ში');
 
-  const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+  const resp = await fetchWithRetry('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -192,7 +221,7 @@ async function sendBrevoEmail({ to, subject, html, text }) {
       htmlContent: html || `<div style="font-family:sans-serif;line-height:1.55;color:#222;">${String(text || '').replace(/\n/g, '<br/>')}</div>`,
       textContent: text || undefined
     })
-  });
+  }, 2, 1500);
 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -253,7 +282,8 @@ app.post('/telegram/notify', async (req, res) => {
   try {
     const { event = 'new_booking', vars = {} } = req.body || {};
     const cfg = await getTelegramConfig();
-    if (!cfg || !cfg.enabled || !cfg.botToken || !Array.isArray(cfg.chatIds) || cfg.chatIds.length === 0) {
+    const ids = extractChatIds(cfg?.chatIds || []);
+    if (!cfg || !cfg.enabled || !cfg.botToken || ids.length === 0) {
       return res.json({ success: false, skipped: true, reason: 'Telegram გამორთულია ან არ არის დაკონფიგურირებული' });
     }
     if (cfg.events && cfg.events[event] === false) {
@@ -261,7 +291,7 @@ app.post('/telegram/notify', async (req, res) => {
     }
     const defaultTpl = '💅 <b>ახალი შეკვეთა ეკოNail საიტიდან!</b>\n👤 მომხმარებელი: {name}\n📞 ტელეფონი: {phone}\n📍 უბანი/მისამართი: {district} {address}\n✨ სერვისი: {service}\n📅 თარიღი/დრო: {date} {time}\n📝 შენიშვნა: {note}';
     const text = renderTemplate(cfg.template || defaultTpl, vars);
-    const results = await sendTelegramMessage(cfg.botToken.trim(), cfg.chatIds, text);
+    const results = await sendTelegramMessage(cfg.botToken.trim(), ids, text);
     return res.json({ success: results.some((r) => r.ok), results });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -273,7 +303,7 @@ app.post('/telegram/test', checkApiKey, async (req, res) => {
   try {
     const cfg = await getTelegramConfig();
     const botToken = (req.body?.botToken || cfg?.botToken || '').trim();
-    const chatIds = req.body?.chatIds || cfg?.chatIds || [];
+    const chatIds = extractChatIds(req.body?.chatIds || cfg?.chatIds || []);
     const text = req.body?.text || '✅ სატესტო შეტყობინება ეკოNail ადმინ-პანელიდან! Telegram ბოტი გამართულად მუშაობს.';
     if (!botToken || !chatIds.length) return res.status(400).json({ success: false, error: 'მიუთითე Bot Token და მინიმუმ 1 Chat ID' });
     const results = await sendTelegramMessage(botToken, chatIds, text);
@@ -289,7 +319,7 @@ app.post('/telegram/detect-chats', checkApiKey, async (req, res) => {
     const cfg = await getTelegramConfig();
     const botToken = (req.body?.botToken || cfg?.botToken || '').trim();
     if (!botToken) return res.status(400).json({ success: false, error: 'მიუთითე Bot Token' });
-    const resp = await fetch(`https://api.telegram.org/bot${botToken}/getUpdates`);
+    const resp = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/getUpdates`, {}, 2, 1500);
     const data = await resp.json();
     if (!data.ok) return res.status(400).json({ success: false, error: data.description || 'Telegram შეცდომა' });
     const seen = new Map();
