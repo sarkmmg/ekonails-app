@@ -1,6 +1,7 @@
 require('dotenv').config();
 const dns = require('dns');
 dns.setDefaultResultOrder('ipv4first');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const QRCode = require('qrcode');
@@ -17,7 +18,10 @@ const {
 const { useFirestoreAuthState } = require('./firestoreAuthState');
 
 const app = express();
-app.use(cors());
+app.use(cors({
+  origin: true,
+  allowedHeaders: ['Content-Type', 'x-api-key', 'x-poll-secret', 'Authorization']
+}));
 app.use(express.json({ limit: '2mb' }));
 
 const PORT = process.env.PORT || 3000;
@@ -30,7 +34,9 @@ let db = null;
 if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
   try {
     const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+    if (!admin.apps.length) {
+      admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+    }
     db = admin.firestore();
     console.log('✅ Firebase Firestore დაკავშირებულია');
   } catch (e) {
@@ -44,6 +50,15 @@ let isConnected = false;
 let clearAuthFn = null;
 let lastLookupTs = 0;
 const memoryCache = new Map();
+
+// ===== QR Login (60s one-time sessions in memory) =====
+const qrSessions = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of qrSessions.entries()) {
+    if (s.expiresAt <= now) qrSessions.delete(id);
+  }
+}, 15000);
 
 function normalizePhone(raw) {
   let digits = String(raw || '').replace(/\D/g, '');
@@ -236,8 +251,84 @@ app.get('/', (req, res) => {
     service: 'ეკოNail WhatsApp, Telegram & Brevo Email API',
     status: isConnected ? 'connected' : 'disconnected',
     storage: db ? 'firestore' : 'local',
-    emailConfigured: Boolean((process.env.BREVO_API_KEY || '').trim())
+    emailConfigured: Boolean((process.env.BREVO_API_KEY || '').trim()),
+    qrLoginReady: Boolean(admin.apps.length)
   });
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'ekonails-app',
+    whatsapp: isConnected ? 'connected' : 'disconnected',
+    storage: db ? 'firestore' : 'local',
+    qrLoginReady: Boolean(admin.apps.length)
+  });
+});
+
+// ===== QR Device Login Endpoints =====
+app.post('/auth/qr/create', (req, res) => {
+  if (!admin.apps.length) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON not configured' });
+  }
+  const sessionId = crypto.randomBytes(16).toString('hex');
+  const pollSecret = crypto.randomBytes(24).toString('hex');
+  const expiresAt = Date.now() + 60_000;
+  const deviceLabel = String(req.body?.deviceLabel || 'კომპიუტერი / ბრაუზერი').slice(0, 80);
+  qrSessions.set(sessionId, {
+    pollSecret,
+    deviceLabel,
+    expiresAt,
+    status: 'pending',
+    customToken: null,
+    rememberDevice: false
+  });
+  res.json({ sessionId, pollSecret, expiresAt });
+});
+
+app.post('/auth/qr/approve', async (req, res) => {
+  if (!admin.apps.length) return res.status(503).json({ error: 'QR login unavailable' });
+  const { sessionId, idToken, approve = true, rememberDevice = false } = req.body || {};
+  const s = qrSessions.get(String(sessionId || ''));
+  if (!s || s.expiresAt <= Date.now()) {
+    return res.status(404).json({ error: 'სესია ამოწურულია ან არ არსებობს' });
+  }
+  if (!approve) {
+    s.status = 'rejected';
+    return res.json({ ok: true, status: 'rejected' });
+  }
+  try {
+    const decoded = await admin.auth().verifyIdToken(String(idToken || ''));
+    const customToken = await admin.auth().createCustomToken(decoded.uid, { qrLogin: true });
+    s.status = 'approved';
+    s.customToken = customToken;
+    s.rememberDevice = Boolean(rememberDevice);
+    return res.json({ ok: true, status: 'approved', rememberDevice: s.rememberDevice });
+  } catch (err) {
+    return res.status(401).json({ error: 'ავტორიზაცია ვერ დადასტურდა' });
+  }
+});
+
+app.get('/auth/qr/status/:sessionId', (req, res) => {
+  const s = qrSessions.get(String(req.params.sessionId || ''));
+  if (!s || s.expiresAt <= Date.now()) {
+    if (s) qrSessions.delete(req.params.sessionId);
+    return res.json({ status: 'expired' });
+  }
+  const secret = String(req.headers['x-poll-secret'] || '');
+  if (secret !== s.pollSecret) {
+    return res.status(403).json({ error: 'Invalid poll secret' });
+  }
+  if (s.status === 'approved') {
+    const payload = { status: 'approved', customToken: s.customToken, rememberDevice: s.rememberDevice };
+    qrSessions.delete(req.params.sessionId);
+    return res.json(payload);
+  }
+  if (s.status === 'rejected') {
+    qrSessions.delete(req.params.sessionId);
+    return res.json({ status: 'rejected' });
+  }
+  return res.json({ status: 'pending', expiresAt: s.expiresAt });
 });
 
 app.get('/qr', checkApiKey, async (req, res) => {
