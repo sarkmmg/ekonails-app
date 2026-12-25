@@ -30,6 +30,13 @@ const AUTH_FOLDER = path.join(__dirname, 'auth_info');
 const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const MIN_REQUEST_GAP_MS = 1500;
 
+// ===== Azure Speech TTS Config =====
+const AZURE_SPEECH_KEY = (process.env.AZURE_SPEECH_KEY || '').trim();
+const AZURE_SPEECH_REGION = (process.env.AZURE_SPEECH_REGION || 'germanywestcentral').trim();
+const AZURE_TTS_VOICE = (process.env.AZURE_TTS_VOICE || 'ka-GE-EkaNeural').trim();
+const TTS_MAX_CHARS = 600;
+const ttsCache = new Map();
+
 let db = null;
 if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
   try {
@@ -65,6 +72,27 @@ function normalizePhone(raw) {
   if (digits.length === 9 && digits.startsWith('5')) digits = '995' + digits;
   else if (digits.length === 10 && digits.startsWith('05')) digits = '995' + digits.slice(1);
   return digits;
+}
+
+function escapeXml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function cleanTextForTts(input) {
+  return String(input || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_~#>|]/g, ' ')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, TTS_MAX_CHARS);
 }
 
 function checkApiKey(req, res, next) {
@@ -248,10 +276,11 @@ async function sendBrevoEmail({ to, subject, html, text }) {
 // ===== Endpoints =====
 app.get('/', (req, res) => {
   res.json({
-    service: 'ეკოNail WhatsApp, Telegram & Brevo Email API',
+    service: 'ეკოNail WhatsApp, Telegram, Brevo Email & Azure TTS API',
     status: isConnected ? 'connected' : 'disconnected',
     storage: db ? 'firestore' : 'local',
     emailConfigured: Boolean((process.env.BREVO_API_KEY || '').trim()),
+    ttsConfigured: Boolean(AZURE_SPEECH_KEY),
     qrLoginReady: Boolean(admin.apps.length)
   });
 });
@@ -262,8 +291,85 @@ app.get('/health', (req, res) => {
     service: 'ekonails-app',
     whatsapp: isConnected ? 'connected' : 'disconnected',
     storage: db ? 'firestore' : 'local',
+    ttsConfigured: Boolean(AZURE_SPEECH_KEY),
     qrLoginReady: Boolean(admin.apps.length)
   });
+});
+
+// ===== Azure Speech TTS Endpoints =====
+app.get('/tts/status', (req, res) => {
+  res.json({
+    ok: true,
+    enabled: Boolean(AZURE_SPEECH_KEY),
+    region: AZURE_SPEECH_REGION,
+    voice: AZURE_TTS_VOICE,
+    cached: ttsCache.size
+  });
+});
+
+app.post('/tts', checkApiKey, async (req, res) => {
+  try {
+    if (!AZURE_SPEECH_KEY) {
+      return res.status(503).json({ success: false, error: 'AZURE_SPEECH_KEY არ არის მითითებული Render-ში' });
+    }
+    const text = cleanTextForTts(req.body?.text || '');
+    if (!text) {
+      return res.status(400).json({ success: false, error: 'ტექსტი ცარიელია' });
+    }
+
+    const allowedVoices = ['ka-GE-EkaNeural', 'ka-GE-GiorgiNeural'];
+    const requestedVoice = String(req.body?.voice || AZURE_TTS_VOICE).trim();
+    const voice = allowedVoices.includes(requestedVoice) ? requestedVoice : 'ka-GE-EkaNeural';
+
+    const cacheKey = crypto.createHash('sha1').update(`${voice}|${text}`).digest('hex');
+    if (ttsCache.has(cacheKey)) {
+      res.set('Content-Type', 'audio/mpeg');
+      res.set('X-TTS-Cache', 'HIT');
+      return res.send(ttsCache.get(cacheKey));
+    }
+
+    const ssml =
+      `<speak version="1.0" xml:lang="ka-GE">` +
+      `<voice name="${voice}">${escapeXml(text)}</voice>` +
+      `</speak>`;
+
+    const endpoint = `https://${AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1`;
+    const ttsResp = await fetchWithRetry(endpoint, {
+      method: 'POST',
+      headers: {
+        'Ocp-Apim-Subscription-Key': AZURE_SPEECH_KEY,
+        'Content-Type': 'application/ssml+xml',
+        'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3',
+        'User-Agent': 'ekonail-tts'
+      },
+      body: ssml
+    }, 1, 800);
+
+    if (!ttsResp.ok) {
+      const errText = await ttsResp.text().catch(() => '');
+      return res.status(ttsResp.status).json({
+        success: false,
+        error: 'Azure TTS შეცდომა',
+        status: ttsResp.status,
+        detail: errText.slice(0, 200)
+      });
+    }
+
+    const audioBuffer = Buffer.from(await ttsResp.arrayBuffer());
+    if (ttsCache.size >= 80) {
+      const firstKey = ttsCache.keys().next().value;
+      if (firstKey) ttsCache.delete(firstKey);
+    }
+    ttsCache.set(cacheKey, audioBuffer);
+
+    res.set('Content-Type', 'audio/mpeg');
+    res.set('X-TTS-Cache', 'MISS');
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.send(audioBuffer);
+  } catch (err) {
+    console.error('TTS error:', err);
+    return res.status(500).json({ success: false, error: 'TTS სერვერის შეცდომა' });
+  }
 });
 
 // ===== QR Device Login Endpoints =====
