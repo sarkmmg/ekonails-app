@@ -175,6 +175,7 @@ setInterval(() => {
 const telegramNotifyLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 12, keyPrefix: 'tg_notify' });
 const qrCreateLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 15, keyPrefix: 'qr_create' });
 const emailBookingLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 12, keyPrefix: 'email_book' });
+const adminAiLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 60, keyPrefix: 'admin_ai' });
 const generalApiLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 120, keyPrefix: 'api' });
 
 // ===== QR Login (60s one-time sessions in memory) =====
@@ -340,6 +341,31 @@ const checkApiKey = asyncHandler(async (req, res, next) => {
     ok: false,
     error: 'არასწორი ან არარსებული ავტორიზაცია'
   });
+});
+
+// Strict Firebase Admin ID Token guard for AI proxy routes
+const requireFirebaseAdminAuth = asyncHandler(async (req, res, next) => {
+  if (!admin.apps.length) {
+    return res.status(503).json({
+      ok: false,
+      error: 'Firebase ავტორიზაცია სერვერზე არ არის კონფიგურირებული.'
+    });
+  }
+  const fbUser = await verifyFirebaseBearerUser(req);
+  if (!fbUser) {
+    return res.status(401).json({
+      ok: false,
+      error: 'საჭიროა ავტორიზაცია (Firebase ID Token).'
+    });
+  }
+  if (!fbUser.isAdmin) {
+    return res.status(403).json({
+      ok: false,
+      error: 'მხოლოდ ავტორიზებულ ადმინისტრატორს აქვს წვდომა.'
+    });
+  }
+  req.authContext = { method: 'firebase_admin', ...fbUser };
+  return next();
 });
 
 async function waitRateLimit() {
@@ -1144,6 +1170,387 @@ app.post('/email/test', generalApiLimiter, checkApiKey, asyncHandler(async (req,
   } catch (err) {
     return res.status(500).json({ success: false, ok: false, error: err?.message || 'სატესტო იმეილის შეცდომა' });
   }
+}));
+
+// ===== 7. Admin Gemini AI Proxy (/api/assistant/status, /api/assistant/chat, /api/parse-notes) =====
+const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-2.5-flash'];
+const GEMINI_REQUEST_TIMEOUT_MS = 25_000;
+const VALID_GEMINI_MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,80}$/;
+
+function getServerGeminiApiKey() {
+  const raw = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!raw || raw === 'MY_GEMINI_API_KEY') return null;
+  return raw;
+}
+
+function resolveGeminiModelChain(preferredModel) {
+  const clean = String(preferredModel || '').trim().replace(/^models\//i, '');
+  const list = [];
+  if (clean && clean.toLowerCase() !== 'auto' && VALID_GEMINI_MODEL_ID_RE.test(clean)) {
+    list.push(clean);
+  }
+  for (const m of GEMINI_FALLBACK_MODELS) {
+    if (!list.includes(m)) list.push(m);
+  }
+  return list;
+}
+
+function sanitizeGeminiHistory(history, currentMessage) {
+  const contents = [];
+  const items = Array.isArray(history) ? history.slice(-10) : [];
+  for (const msg of items) {
+    if (!msg || typeof msg !== 'object') continue;
+    const role = msg.role === 'assistant' || msg.role === 'model' ? 'model' : 'user';
+    const text = String(msg.text || msg.content || '').trim().slice(0, 800);
+    if (!text) continue;
+    contents.push({ role, parts: [{ text }] });
+  }
+  contents.push({ role: 'user', parts: [{ text: currentMessage }] });
+  return contents;
+}
+
+function parseJsonObjectLenient(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        const parsed = JSON.parse(cleaned.slice(start, end + 1));
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function callGeminiGenerateContent({
+  apiKey,
+  model,
+  systemInstruction,
+  contents,
+  temperature = 0.3,
+  responseMimeType,
+  maxOutputTokens,
+}) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents,
+        generationConfig: {
+          temperature,
+          ...(responseMimeType ? { responseMimeType } : {}),
+          ...(typeof maxOutputTokens === 'number' ? { maxOutputTokens } : {}),
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    const rawBody = await response.json().catch(() => null);
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        code: `HTTP ${response.status}`,
+        model,
+        detail:
+          rawBody?.error?.message ||
+          rawBody?.error?.status ||
+          response.statusText ||
+          'უცნობი API შეცდომა',
+      };
+    }
+
+    const parts = rawBody?.candidates?.[0]?.content?.parts || [];
+    const text = parts
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join('')
+      .trim();
+
+    if (!text) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'HTTP 502',
+        model,
+        detail: 'მოდელმა ცარიელი პასუხი დააბრუნა',
+      };
+    }
+
+    return { ok: true, model, text };
+  } catch (err) {
+    const timedOut = err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: timedOut ? 408 : null,
+      code: timedOut ? 'TIMEOUT' : 'NETWORK',
+      model,
+      detail: timedOut ? 'მოთხოვნის დრო ამოიწურა' : (err?.message || 'ქსელის შეცდომა'),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runGeminiModelChain(models, attemptFn) {
+  let lastFailure = { ok: false, status: 503, code: 'UNAVAILABLE', model: models[0] || '', detail: '' };
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const res = await attemptFn(model);
+    if (res.ok) return res;
+    lastFailure = res;
+    if (res.status === 401 || res.status === 402 || res.status === 403) {
+      break;
+    }
+    if (i < models.length - 1) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  return lastFailure;
+}
+
+// 7a. Lightweight admin-only AI proxy status check (zero key leakage, zero quota spend by default)
+app.get('/api/assistant/status', adminAiLimiter, requireFirebaseAdminAuth, asyncHandler(async (req, res) => {
+  const apiKey = getServerGeminiApiKey();
+  const preferredModel = typeof req.query.model === 'string' ? req.query.model.trim().slice(0, 80) : '';
+  const modelChain = resolveGeminiModelChain(preferredModel);
+  const primaryModel = modelChain[0] || 'gemini-3.5-flash-lite';
+  const configured = Boolean(apiKey);
+  const shouldPing = String(req.query.ping || '').trim() === '1';
+
+  if (!shouldPing || !apiKey) {
+    return res.json({
+      ok: true,
+      configured,
+      model: primaryModel,
+      ...(shouldPing ? { pinged: false } : {}),
+    });
+  }
+
+  const startedAt = Date.now();
+  const pingResult = await runGeminiModelChain(modelChain, async (model) => {
+    const rest = await callGeminiGenerateContent({
+      apiKey,
+      model,
+      systemInstruction: 'უპასუხე მხოლოდ სიტყვით: OK',
+      contents: [{ role: 'user', parts: [{ text: 'OK' }] }],
+      temperature: 0,
+      maxOutputTokens: 16,
+    });
+    if (!rest.ok) return rest;
+    return { ok: true, model };
+  });
+
+  const latencyMs = Math.round(Date.now() - startedAt);
+  if (pingResult.ok) {
+    return res.json({
+      ok: true,
+      configured: true,
+      model: pingResult.model || primaryModel,
+      pinged: true,
+      pingOk: true,
+      latencyMs,
+    });
+  }
+
+  return res.json({
+    ok: true,
+    configured: true,
+    model: pingResult.model || primaryModel,
+    pinged: true,
+    pingOk: false,
+    httpStatus: pingResult.status ?? null,
+    latencyMs,
+  });
+}));
+
+// 7b. Admin AI Assistant chat proxy
+app.post('/api/assistant/chat', adminAiLimiter, requireFirebaseAdminAuth, asyncHandler(async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const message = typeof body.message === 'string' ? body.message.trim().slice(0, 2000) : '';
+  if (!message) {
+    return res.status(400).json({ ok: false, error: 'გთხოვთ დაწეროთ ან უკარნახოთ შეკითხვა.' });
+  }
+
+  const apiKey = getServerGeminiApiKey();
+  if (!apiKey) {
+    return res.status(503).json({
+      ok: false,
+      error: 'GEMINI_API_KEY არ არის კონფიგურირებული სერვერზე.',
+    });
+  }
+
+  const history = Array.isArray(body.history) ? body.history : [];
+  const context = body.context && typeof body.context === 'object' ? body.context : {};
+  const preferredModel = typeof body.preferredModel === 'string' ? body.preferredModel : '';
+  const sanitizedContents = sanitizeGeminiHistory(history, message);
+  const contextJson = JSON.stringify(context).slice(0, 22000);
+
+  const systemInstruction = `შენ ხარ „ეკოს AI ასისტენტი“ — ეკოNail მობილური მანიკურისა და პედიკურის სპეციალისტის პერსონალური ასისტენტი საქართველოში.
+ყოველთვის უპასუხე ბუნებრივი, თბილი და ლაკონური ქართულით (მაქსიმუმ 4–6 მოკლე წინადადება ან მოკლე პუნქტები).
+გამოიყენე მხოლოდ ქვემოთ მოცემული რეალური აპლიკაციის მონაცემები — არ გამოიგონო ვიზიტები, მომხმარებლები ან ციფრები.
+ყურადღება მიაქციე ზუსტ თბილისის თარიღსა და დროს (tbilisiDateTime), მიმდინარე თვეს (currentMonthYear), მომხმარებლების რაოდენობას (totalClientsCount), ამ თვისა და მომავალ ჩაწერებს (thisMonthAppointments, upcomingAppointments), უბნებს, სერვისების ფასებს, სამუშაო საათებს, ტრანსპორტისა და პარკინგის ხარჯებს და წმინდა მოგებას.
+
+მოქმედების ღილაკები (actions) დაამატე მხოლოდ მაშინ, როცა ისინი პირდაპირ გამოადგება მომხმარებელს (მაქსიმუმ 3 ღილაკი):
+- "shift_appointment": თუ ეკო აგვიანებს ან ითხოვს ვიზიტის გადაწევას (მიუთითე ზუსტი appointmentId კონტექსტიდან და shiftMinutes მაგ. 15 ან 30)
+- "open_whatsapp": თუ საჭიროა მომხმარებელთან დაკავშირება / შეტყობინების გაგზავნა (მიუთითე clientPhone ან clientName კონტექსტიდან და whatsappText ქართულად)
+- "complete_appointment": თუ ეკო ამბობს რომ ვიზიტი დასრულდა (მიუთითე appointmentId)
+- "cancel_appointment": თუ ეკო ითხოვს ვიზიტის გაუქმებას (მიუთითე appointmentId)
+- "open_booking": თუ იპოვე თავისუფალი დრო ახალი ჩაწერისთვის (შეგიძლია მიუთითო date YYYY-MM-DD და startTime HH:MM)
+- "open_schedule": განრიგის კონკრეტულ დღეზე გადასვლისთვის (მიუთითე date YYYY-MM-DD)
+- "open_districts": მომხმარებლებისა და უბნების სანახავად
+
+უპასუხე მხოლოდ ვალიდური JSON ობიექტით:
+{"reply": "მკაფიო, ლაკონური პასუხი ქართულ ენაზე", "actions": []}
+
+აპლიკაციის მიმდინარე რეალური მონაცემები (JSON):
+${contextJson}`;
+
+  const result = await runGeminiModelChain(resolveGeminiModelChain(preferredModel), async (model) => {
+    const rest = await callGeminiGenerateContent({
+      apiKey,
+      model,
+      systemInstruction,
+      contents: sanitizedContents,
+      temperature: 0.3,
+      responseMimeType: 'application/json',
+    });
+    if (!rest.ok) return rest;
+
+    const parsed = parseJsonObjectLenient(rest.text);
+    const replyText =
+      typeof parsed?.reply === 'string' && parsed.reply.trim()
+        ? parsed.reply.trim()
+        : rest.text && !rest.text.startsWith('{')
+          ? rest.text
+          : '';
+    if (!replyText) {
+      return { ok: false, status: 502, code: 'HTTP 502', model, detail: 'მოდელმა ცარიელი პასუხი დააბრუნა' };
+    }
+    return {
+      ok: true,
+      model,
+      data: {
+        reply: replyText,
+        actions: Array.isArray(parsed?.actions) ? parsed.actions.slice(0, 3) : [],
+      },
+    };
+  });
+
+  if (result.ok) {
+    return res.json(result.data);
+  }
+
+  const httpStatus = result.status && result.status >= 400 && result.status <= 599 ? result.status : 503;
+  return res.status(httpStatus).json({
+    ok: false,
+    error:
+      result.code === 'TIMEOUT' || httpStatus === 408
+        ? 'AI ასისტენტმა პასუხი ვერ დააბრუნა დროულად. სცადეთ კიდევ ერთხელ.'
+        : httpStatus === 402
+          ? 'Gemini API-ის კრედიტები ამოიწურა (HTTP 402). შეამოწმეთ ბალანსი AI Studio-ში.'
+          : `AI ასისტენტი დროებით გადატვირთულია (HTTP ${httpStatus}). სცადეთ რამდენიმე წამში.`,
+  });
+}));
+
+// 7c. Admin AI Notes Parser proxy
+app.post('/api/parse-notes', adminAiLimiter, requireFirebaseAdminAuth, asyncHandler(async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const text = typeof body.text === 'string' ? body.text.trim().slice(0, 12000) : '';
+  if (!text) {
+    return res.status(400).json({ ok: false, error: 'გთხოვთ შეიყვანოთ ტექსტი დამუშავებამდე.' });
+  }
+
+  const apiKey = getServerGeminiApiKey();
+  if (!apiKey) {
+    return res.status(503).json({
+      ok: false,
+      error: 'GEMINI_API_KEY არ არის კონფიგურირებული სერვერზე.',
+    });
+  }
+
+  const todayIso = typeof body.todayIso === 'string' ? body.todayIso : '';
+  const refDate = /^\d{4}-\d{2}-\d{2}$/.test(todayIso) ? todayIso : new Date().toISOString().slice(0, 10);
+  const serviceCatalog = Array.isArray(body.serviceCatalog) ? body.serviceCatalog : [];
+  const catalogList = serviceCatalog
+    .filter((item) => typeof item === 'string' && item.trim().length > 0)
+    .slice(0, 50)
+    .map((item) => item.trim().slice(0, 100))
+    .join(', ');
+  const preferredModel = typeof body.preferredModel === 'string' ? body.preferredModel : '';
+
+  const systemInstruction = `შენ ხარ ეკოNail-ის (მობილური მანიკურისა და პედიკურის სპეციალისტი საქართველოში) ჭკვიანი ასისტენტი.
+ამოიღე მოწოდებული ქართული ტექსტიდან თითოეული მომხმარებლის ან ჩაწერის სტრუქტურირებული მონაცემები.
+დღევანდელი თარიღია: ${refDate}. თუ ტექსტში წერია "დღეს", "ხვალ" ან "ზეგ", გამოთვალე ზუსტი YYYY-MM-DD თარიღი ${refDate}-დან.
+თუ ქალაქი მითითებული არ არის მაგრამ თბილისის უბანია (მაგ: საბურთალო, ვაკე, ვერა, გლდანი), ჩაწერე ქალაქი "თბილისი".
+არსებული სერვისების კატალოგი: ${catalogList}. შეძლებისდაგვარად შეუსაბამე სერვისების დასახელებები კატალოგს.
+თუ მომხმარებელს აქვს კონკრეტული თარიღი და დრო, destination იყოს "schedule", წინააღმდეგ შემთხვევაში "districts".
+პასუხი დააბრუნე მხოლოდ ვალიდური JSON მასივის სახით, ქართულ ენაზე:
+[{"clientName":"...","phone":"","city":"თბილისი","district":"","street":"","apartment":"","accessNotes":"","nailNotes":"","date":"YYYY-MM-DD ან ცარიელი","time":"HH:MM ან ცარიელი","services":["..."],"price":0,"destination":"schedule ან districts"}]`;
+
+  const result = await runGeminiModelChain(resolveGeminiModelChain(preferredModel), async (model) => {
+    const rest = await callGeminiGenerateContent({
+      apiKey,
+      model,
+      systemInstruction,
+      contents: [{ role: 'user', parts: [{ text }] }],
+      temperature: 0.2,
+      responseMimeType: 'application/json',
+    });
+    if (!rest.ok) return rest;
+
+    try {
+      const cleaned = rest.text
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+      const parsed = JSON.parse(cleaned);
+      if (!Array.isArray(parsed)) {
+        return { ok: false, status: 502, code: 'HTTP 502', model, detail: 'AI-მ არასწორი ფორმატის პასუხი დააბრუნა.' };
+      }
+      return { ok: true, model, data: parsed };
+    } catch {
+      return { ok: false, status: 502, code: 'HTTP 502', model, detail: 'AI-მ არასწორი JSON პასუხი დააბრუნა.' };
+    }
+  });
+
+  if (result.ok) {
+    return res.json({ items: result.data });
+  }
+
+  const httpStatus = result.status && result.status >= 400 && result.status <= 599 ? result.status : 502;
+  return res.status(httpStatus).json({
+    ok: false,
+    error:
+      result.code === 'TIMEOUT' || httpStatus === 408
+        ? 'მოთხოვნის დრო ამოიწურა. გთხოვთ სცადოთ კიდევ ერთხელ.'
+        : httpStatus === 402
+          ? 'Gemini API-ის კრედიტები ამოიწურა (HTTP 402). შეამოწმეთ ბალანსი AI Studio-ში.'
+          : `Gemini API შეცდომა: ${result.detail}`,
+  });
 }));
 
 // Global Express 4 error middleware (catches unhandled asyncHandler rejections cleanly)
