@@ -15,20 +15,63 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion
 } = require('@whiskeysockets/baileys');
+const { getFirestore } = require('firebase-admin/firestore');
 const { useFirestoreAuthState } = require('./firestoreAuthState');
 
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://ekonails.onrender.com',
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173',
+];
+const EXTRA_ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+const ALLOWED_ORIGINS_SET = new Set([...DEFAULT_ALLOWED_ORIGINS, ...EXTRA_ALLOWED_ORIGINS]);
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  const clean = String(origin).trim().replace(/\/+$/, '');
+  return ALLOWED_ORIGINS_SET.has(clean);
+}
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
 app.use(cors({
-  origin: true,
+  origin(origin, callback) {
+    // Allow same-origin / server-to-server health probes with no Origin header;
+    // block cross-origin browser requests from unlisted domains.
+    if (!origin || isAllowedOrigin(origin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
   allowedHeaders: ['Content-Type', 'x-api-key', 'x-poll-secret', 'Authorization']
 }));
 app.use(express.json({ limit: '2mb' }));
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = (process.env.API_KEY || '').trim();
+const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'sarkmmg@gmail.com').trim().toLowerCase();
+const FIRESTORE_DATABASE_ID = (process.env.FIRESTORE_DATABASE_ID || '').trim();
 const AUTH_FOLDER = path.join(__dirname, 'auth_info');
 const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const MIN_REQUEST_GAP_MS = 1500;
+const MAX_QR_SESSIONS = 500;
 
 // ===== Azure Speech TTS Config =====
 const AZURE_SPEECH_KEY = (process.env.AZURE_SPEECH_KEY || '').trim();
@@ -44,7 +87,9 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
     if (!admin.apps.length) {
       admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
     }
-    db = admin.firestore();
+    db = FIRESTORE_DATABASE_ID
+      ? getFirestore(admin.app(), FIRESTORE_DATABASE_ID)
+      : admin.firestore();
     console.log('✅ Firebase Firestore დაკავშირებულია');
   } catch (e) {
     console.error('⚠️ FIREBASE_SERVICE_ACCOUNT_JSON შეცდომა:', e.message);
@@ -58,6 +103,49 @@ let clearAuthFn = null;
 let lastLookupTs = 0;
 const memoryCache = new Map();
 
+// ===== In-Memory Per-IP Rate Limiter =====
+const rateLimitStores = [];
+function createRateLimiter({ windowMs, max, keyPrefix = 'rl' }) {
+  const store = new Map();
+  rateLimitStores.push(store);
+  return function rateLimitMiddleware(req, res, next) {
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+    const entry = store.get(key);
+    if (!entry || entry.resetAt <= now) {
+      if (store.size > 5000) store.clear();
+      store.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        ok: false,
+        error: 'ძალიან ბევრი მოთხოვნაა — სცადეთ მოგვიანებით'
+      });
+    }
+    return next();
+  };
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const store of rateLimitStores) {
+    for (const [k, v] of store.entries()) {
+      if (v.resetAt <= now) store.delete(k);
+    }
+  }
+}, 60_000).unref();
+
+const telegramNotifyLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 12, keyPrefix: 'tg_notify' });
+const qrCreateLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 15, keyPrefix: 'qr_create' });
+const emailBookingLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 12, keyPrefix: 'email_book' });
+const generalApiLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 120, keyPrefix: 'api' });
+
 // ===== QR Login (60s one-time sessions in memory) =====
 const qrSessions = new Map();
 setInterval(() => {
@@ -65,7 +153,16 @@ setInterval(() => {
   for (const [id, s] of qrSessions.entries()) {
     if (s.expiresAt <= now) qrSessions.delete(id);
   }
-}, 15000);
+}, 15000).unref();
+
+// ===== Booking Notification Deduplication (prevents replay spam per bookingId) =====
+const recentBookingNotifyMap = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, exp] of recentBookingNotifyMap.entries()) {
+    if (exp <= now) recentBookingNotifyMap.delete(k);
+  }
+}, 60_000).unref();
 
 function normalizePhone(raw) {
   let digits = String(raw || '').replace(/\D/g, '');
@@ -95,13 +192,100 @@ function cleanTextForTts(input) {
     .slice(0, TTS_MAX_CHARS);
 }
 
-function checkApiKey(req, res, next) {
-  if (!API_KEY) return next();
-  const provided = req.headers['x-api-key'] || req.query.key;
-  if (provided !== API_KEY) {
-    return res.status(401).json({ success: false, error: 'არასწორი ან არარსებული API_KEY' });
+// ===== Timing-Safe API Key + Firebase Admin ID Token Verification =====
+function timingSafeMatch(provided, expected) {
+  if (!expected || !provided) return false;
+  const a = Buffer.from(String(provided), 'utf8');
+  const b = Buffer.from(String(expected), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function extractBearerToken(req) {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (!authHeader.toLowerCase().startsWith('bearer ')) return '';
+  return authHeader.slice(7).trim();
+}
+
+let cachedAdminEmails = { emails: [], expiresAt: 0 };
+async function getAuthorizedAdminEmails() {
+  const now = Date.now();
+  if (cachedAdminEmails.expiresAt > now) {
+    return cachedAdminEmails.emails;
   }
-  next();
+  if (!db) return [];
+  try {
+    const snap = await db.collection('config').doc('admins').get();
+    const raw = snap.exists ? snap.data()?.emails : [];
+    const list = Array.isArray(raw)
+      ? raw.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    cachedAdminEmails = { emails: list, expiresAt: now + 5 * 60_000 };
+    return list;
+  } catch {
+    return cachedAdminEmails.emails;
+  }
+}
+
+async function verifyFirebaseBearerUser(req) {
+  if (!admin.apps.length) return null;
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  try {
+    const decoded = await admin.auth().verifyIdToken(token);
+    const email = String(decoded.email || '').trim().toLowerCase();
+    const emailVerified = decoded.email_verified === true;
+    let isAdmin = false;
+    if (email && emailVerified) {
+      if (email === SUPER_ADMIN_EMAIL) {
+        isAdmin = true;
+      } else {
+        const dynamicAdmins = await getAuthorizedAdminEmails();
+        isAdmin = dynamicAdmins.includes(email);
+      }
+    }
+    return {
+      uid: decoded.uid,
+      email,
+      emailVerified,
+      isAdmin,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function hasValidApiKey(req) {
+  if (!API_KEY) return false; // FAIL-CLOSED: never allow when API_KEY is empty
+  const provided = String(req.headers['x-api-key'] || req.query.key || '').trim();
+  return timingSafeMatch(provided, API_KEY);
+}
+
+async function checkApiKey(req, res, next) {
+  if (hasValidApiKey(req)) {
+    req.authContext = { method: 'api_key', isAdmin: true };
+    return next();
+  }
+
+  const fbUser = await verifyFirebaseBearerUser(req);
+  if (fbUser && fbUser.isAdmin) {
+    req.authContext = { method: 'firebase_admin', ...fbUser };
+    return next();
+  }
+
+  if (!API_KEY && !admin.apps.length) {
+    return res.status(503).json({
+      success: false,
+      ok: false,
+      error: 'სერვერზე ავტორიზაცია არ არის კონფიგურირებული (API_KEY / Firebase)'
+    });
+  }
+
+  return res.status(401).json({
+    success: false,
+    ok: false,
+    error: 'არასწორი ან არარსებული ავტორიზაცია'
+  });
 }
 
 async function waitRateLimit() {
@@ -307,7 +491,7 @@ app.get('/tts/status', (req, res) => {
   });
 });
 
-app.post('/tts', checkApiKey, async (req, res) => {
+app.post('/tts', generalApiLimiter, checkApiKey, async (req, res) => {
   try {
     if (!AZURE_SPEECH_KEY) {
       return res.status(503).json({ success: false, error: 'AZURE_SPEECH_KEY არ არის მითითებული Render-ში' });
@@ -372,10 +556,94 @@ app.post('/tts', checkApiKey, async (req, res) => {
   }
 });
 
+// ===== Helper: Verify recent public booking in Firestore =====
+async function verifyRecentPublicBooking(bookingId) {
+  if (!db) return null;
+  const cleanId = String(bookingId || '').trim();
+  if (!cleanId || !/^[a-zA-Z0-9_-]{4,128}$/.test(cleanId)) return null;
+  try {
+    const snap = await db.collection('public_bookings').doc(cleanId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() || {};
+    const createdMs =
+      data.createdAt && typeof data.createdAt.toMillis === 'function'
+        ? data.createdAt.toMillis()
+        : typeof data.createdAt === 'number'
+          ? data.createdAt
+          : Date.parse(String(data.createdAt || ''));
+    if (Number.isFinite(createdMs) && Date.now() - createdMs > 15 * 60_000) {
+      return null;
+    }
+    return { id: snap.id, ...data };
+  } catch {
+    return null;
+  }
+}
+
+async function getAdminEmailNotificationConfig() {
+  if (!db) return { enabled: true, adminEmails: [] };
+  try {
+    const [adminSnap, siteSnap] = await Promise.all([
+      db.collection('config').doc('admin_settings').get().catch(() => null),
+      db.collection('config').doc('site_settings').get().catch(() => null),
+    ]);
+    const adminData = adminSnap?.exists ? adminSnap.data() || {} : {};
+    const siteData = siteSnap?.exists ? siteSnap.data() || {} : {};
+    const enabled =
+      typeof adminData.emailNotificationsEnabled === 'boolean'
+        ? adminData.emailNotificationsEnabled
+        : siteData.emailNotificationsEnabled !== false;
+    const rawEmails = Array.isArray(adminData.adminNotificationEmails)
+      ? adminData.adminNotificationEmails
+      : Array.isArray(siteData.adminNotificationEmails)
+        ? siteData.adminNotificationEmails
+        : [];
+    const adminEmails = Array.from(
+      new Set(
+        rawEmails
+          .map((e) => String(e || '').trim().toLowerCase())
+          .filter((e) => e.length >= 5 && e.length <= 160 && e.includes('@') && e.includes('.'))
+      )
+    ).slice(0, 10);
+    return { enabled, adminEmails };
+  } catch {
+    return { enabled: true, adminEmails: [] };
+  }
+}
+
+async function recordTelegramDeliveryStatusServer({ ok, skipped, event, httpStatus, reason }) {
+  if (!db) return;
+  try {
+    await db.collection('config').doc('telegram_status').set(
+      {
+        ok: Boolean(ok),
+        skipped: Boolean(skipped),
+        event: String(event || 'new_booking').slice(0, 40),
+        ...(typeof httpStatus === 'number' ? { httpStatus: Math.round(httpStatus) } : {}),
+        reason: String(reason || '').slice(0, 240),
+        timestamp: new Date().toISOString(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non-blocking diagnostic status write
+  }
+}
+
 // ===== QR Device Login Endpoints =====
-app.post('/auth/qr/create', (req, res) => {
+app.post('/auth/qr/create', qrCreateLimiter, async (req, res) => {
   if (!admin.apps.length) {
     return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON not configured' });
+  }
+  const reqOrigin = String(req.headers.origin || '').trim();
+  const hasOriginAuth = isAllowedOrigin(reqOrigin);
+  const hasKeyOrToken = hasValidApiKey(req) || Boolean(await verifyFirebaseBearerUser(req));
+  if (!hasOriginAuth && !hasKeyOrToken) {
+    return res.status(403).json({ error: 'არანებადართული წყარო QR სესიის შესაქმნელად' });
+  }
+  if (qrSessions.size >= MAX_QR_SESSIONS) {
+    return res.status(429).json({ error: 'QR სესიების ლიმიტი ამოიწურა — სცადეთ 1 წუთში' });
   }
   const sessionId = crypto.randomBytes(16).toString('hex');
   const pollSecret = crypto.randomBytes(24).toString('hex');
@@ -392,19 +660,22 @@ app.post('/auth/qr/create', (req, res) => {
   res.json({ sessionId, pollSecret, expiresAt });
 });
 
-app.post('/auth/qr/approve', async (req, res) => {
+app.post('/auth/qr/approve', generalApiLimiter, async (req, res) => {
   if (!admin.apps.length) return res.status(503).json({ error: 'QR login unavailable' });
   const { sessionId, idToken, approve = true, rememberDevice = false } = req.body || {};
   const s = qrSessions.get(String(sessionId || ''));
   if (!s || s.expiresAt <= Date.now()) {
     return res.status(404).json({ error: 'სესია ამოწურულია ან არ არსებობს' });
   }
-  if (!approve) {
-    s.status = 'rejected';
-    return res.json({ ok: true, status: 'rejected' });
+  if (s.status !== 'pending') {
+    return res.status(409).json({ error: 'სესია უკვე დამუშავებულია' });
   }
   try {
     const decoded = await admin.auth().verifyIdToken(String(idToken || ''));
+    if (!approve) {
+      s.status = 'rejected';
+      return res.json({ ok: true, status: 'rejected' });
+    }
     const customToken = await admin.auth().createCustomToken(decoded.uid, { qrLogin: true });
     s.status = 'approved';
     s.customToken = customToken;
@@ -415,14 +686,14 @@ app.post('/auth/qr/approve', async (req, res) => {
   }
 });
 
-app.get('/auth/qr/status/:sessionId', (req, res) => {
+app.get('/auth/qr/status/:sessionId', generalApiLimiter, (req, res) => {
   const s = qrSessions.get(String(req.params.sessionId || ''));
   if (!s || s.expiresAt <= Date.now()) {
     if (s) qrSessions.delete(req.params.sessionId);
     return res.json({ status: 'expired' });
   }
   const secret = String(req.headers['x-poll-secret'] || '');
-  if (secret !== s.pollSecret) {
+  if (!timingSafeMatch(secret, s.pollSecret)) {
     return res.status(403).json({ error: 'Invalid poll secret' });
   }
   if (s.status === 'approved') {
@@ -437,35 +708,43 @@ app.get('/auth/qr/status/:sessionId', (req, res) => {
   return res.json({ status: 'pending', expiresAt: s.expiresAt });
 });
 
-app.get('/qr', checkApiKey, async (req, res) => {
-  if (isConnected) return res.send('<div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2 style="color:green;">✅ WhatsApp უკვე დაკავშირებულია!</h2></div>');
-  if (!latestQR) return res.send('<meta http-equiv="refresh" content="3"><div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2>⏳ QR კოდი იტვირთება...</h2></div>');
-  const qrImage = await QRCode.toDataURL(latestQR);
-  res.send(`<meta http-equiv="refresh" content="20"><div style="text-align:center;font-family:sans-serif;margin-top:40px;"><h2>დაასკანერე სარეზერვო WhatsApp-ით</h2><img src="${qrImage}" style="width:280px;height:280px;border:1px solid #ddd;padding:10px;border-radius:12px;" /><p>WhatsApp ➔ <b>Linked Devices</b> ➔ <b>Link a Device</b></p></div>`);
-});
-
-app.get('/avatar', checkApiKey, async (req, res) => {
-  const cleanPhone = normalizePhone(req.query.phone);
-  const forceRefresh = req.query.refresh === '1';
-  if (cleanPhone.length < 9) return res.status(400).json({ success: false, error: 'ტელეფონის ნომერი არასწორია' });
-  if (!forceRefresh) {
-    const cached = await getCachedAvatar(cleanPhone);
-    if (cached) return res.json({ success: Boolean(cached.dataUrl), phone: cleanPhone, dataUrl: cached.dataUrl, cached: true });
-  }
-  if (!isConnected || !sock) return res.status(503).json({ success: false, error: 'WhatsApp არ არის დაკავშირებული' });
-  await waitRateLimit();
+app.get('/qr', generalApiLimiter, checkApiKey, async (req, res) => {
   try {
-    const avatarUrl = await sock.profilePictureUrl(`${cleanPhone}@s.whatsapp.net`, 'preview');
-    const dataUrl = await downloadAsDataUrl(avatarUrl);
-    await saveCachedAvatar(cleanPhone, dataUrl);
-    return res.json({ success: true, phone: cleanPhone, dataUrl, cached: false });
+    if (isConnected) return res.send('<div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2 style="color:green;">✅ WhatsApp უკვე დაკავშირებულია!</h2></div>');
+    if (!latestQR) return res.send('<meta http-equiv="refresh" content="3"><div style="text-align:center;font-family:sans-serif;margin-top:50px;"><h2>⏳ QR კოდი იტვირთება...</h2></div>');
+    const qrImage = await QRCode.toDataURL(latestQR);
+    res.send(`<meta http-equiv="refresh" content="20"><div style="text-align:center;font-family:sans-serif;margin-top:40px;"><h2>დაასკანერე სარეზერვო WhatsApp-ით</h2><img src="${qrImage}" style="width:280px;height:280px;border:1px solid #ddd;padding:10px;border-radius:12px;" /><p>WhatsApp ➔ <b>Linked Devices</b> ➔ <b>Link a Device</b></p></div>`);
   } catch (err) {
-    await saveCachedAvatar(cleanPhone, null);
-    return res.status(404).json({ success: false, phone: cleanPhone, dataUrl: null, error: 'ავატარი დამალულია ან ვერ მოიძებნა' });
+    res.status(500).json({ success: false, ok: false, error: 'QR კოდის გენერაციის შეცდომა' });
   }
 });
 
-app.post('/logout', checkApiKey, async (req, res) => {
+app.get('/avatar', generalApiLimiter, checkApiKey, async (req, res) => {
+  try {
+    const cleanPhone = normalizePhone(req.query.phone);
+    const forceRefresh = req.query.refresh === '1';
+    if (cleanPhone.length < 9) return res.status(400).json({ success: false, error: 'ტელეფონის ნომერი არასწორია' });
+    if (!forceRefresh) {
+      const cached = await getCachedAvatar(cleanPhone);
+      if (cached) return res.json({ success: Boolean(cached.dataUrl), phone: cleanPhone, dataUrl: cached.dataUrl, cached: true });
+    }
+    if (!isConnected || !sock) return res.status(503).json({ success: false, error: 'WhatsApp არ არის დაკავშირებული' });
+    await waitRateLimit();
+    try {
+      const avatarUrl = await sock.profilePictureUrl(`${cleanPhone}@s.whatsapp.net`, 'preview');
+      const dataUrl = await downloadAsDataUrl(avatarUrl);
+      await saveCachedAvatar(cleanPhone, dataUrl);
+      return res.json({ success: true, phone: cleanPhone, dataUrl, cached: false });
+    } catch (err) {
+      await saveCachedAvatar(cleanPhone, null);
+      return res.status(404).json({ success: false, phone: cleanPhone, dataUrl: null, error: 'ავატარი დამალულია ან ვერ მოიძებნა' });
+    }
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'ავატარის მიღების შეცდომა' });
+  }
+});
+
+app.post('/logout', generalApiLimiter, checkApiKey, async (req, res) => {
   try {
     if (sock) await sock.logout();
     res.json({ success: true, message: 'სესია გაუქმდა' });
@@ -474,51 +753,99 @@ app.post('/logout', checkApiKey, async (req, res) => {
   }
 });
 
-// 1. Telegram საჯარო შეტყობინება საიტიდან
-app.post('/telegram/notify', async (req, res) => {
+// 1. Telegram საჯარო შეტყობინება საიტიდან (დაცულია ავტორიზაციით / bookingId ვერიფიკაციით + Rate Limit)
+app.post('/telegram/notify', telegramNotifyLimiter, async (req, res) => {
   try {
-    const { event = 'new_booking', vars = {} } = req.body || {};
+    const { event = 'new_booking', vars = {}, bookingId = '' } = req.body || {};
+    const validEvents = ['new_booking', 'new_registration', 'booking_cancelled'];
+    const cleanEvent = validEvents.includes(String(event)) ? String(event) : 'new_booking';
+
+    // Authorization check:
+    // 1) Valid API key or verified Firebase user (admin or signed-in customer), OR
+    // 2) For guest new_booking, verified recent public_bookings/{bookingId} document in Firestore
+    const keyOk = hasValidApiKey(req);
+    const fbUser = keyOk ? null : await verifyFirebaseBearerUser(req);
+    let authorized = keyOk || Boolean(fbUser);
+
+    if (!authorized && cleanEvent === 'new_booking' && bookingId) {
+      const dedupeKey = `tg:${String(bookingId).trim()}`;
+      if (recentBookingNotifyMap.has(dedupeKey)) {
+        return res.json({ success: true, ok: true, skipped: true, reason: 'უკვე გაგზავნილია' });
+      }
+      const bookingDoc = await verifyRecentPublicBooking(bookingId);
+      if (bookingDoc && bookingDoc.status === 'pending') {
+        authorized = true;
+        recentBookingNotifyMap.set(dedupeKey, Date.now() + 10 * 60_000);
+      }
+    }
+
+    if (!authorized) {
+      return res.status(401).json({
+        success: false,
+        ok: false,
+        error: 'ავტორიზაცია ან ვალიდური ჯავშნის ID სავალდებულოა'
+      });
+    }
+
     const cfg = await getTelegramConfig();
     const ids = extractChatIds(cfg?.chatIds || []);
     if (!cfg || !cfg.enabled || !cfg.botToken || ids.length === 0) {
-      return res.json({ success: false, skipped: true, reason: 'Telegram გამორთულია ან არ არის დაკონფიგურირებული' });
+      return res.json({ success: false, ok: true, skipped: true, reason: 'Telegram გამორთულია ან არ არის დაკონფიგურირებული' });
     }
-    if (cfg.events && cfg.events[event] === false) {
-      return res.json({ success: false, skipped: true, reason: 'ეს მოვლენა გამორთულია' });
+    if (cfg.events && cfg.events[cleanEvent] === false) {
+      return res.json({ success: false, ok: true, skipped: true, reason: 'ეს მოვლენა გამორთულია' });
+    }
+
+    const safeVars = {};
+    if (vars && typeof vars === 'object') {
+      for (const [k, v] of Object.entries(vars)) {
+        safeVars[k] = escapeXml(String(v ?? '').slice(0, 300));
+      }
     }
     const defaultTpl = '💅 <b>ახალი შეკვეთა ეკოNail საიტიდან!</b>\n👤 მომხმარებელი: {name}\n📞 ტელეფონი: {phone}\n📍 უბანი/მისამართი: {district} {address}\n✨ სერვისი: {service}\n📅 თარიღი/დრო: {date} {time}\n📝 შენიშვნა: {note}';
-    const text = renderTemplate(cfg.template || defaultTpl, vars);
+    const text = renderTemplate(cfg.template || defaultTpl, safeVars);
     const results = await sendTelegramMessage(cfg.botToken.trim(), ids, text);
-    return res.json({ success: results.some((r) => r.ok), results });
+    const sentCount = results.filter((r) => r.ok).length;
+    const anyOk = sentCount > 0;
+    void recordTelegramDeliveryStatusServer({
+      ok: anyOk,
+      skipped: false,
+      event: cleanEvent,
+      httpStatus: 200,
+      reason: anyOk ? `წარმატებით გაიგზავნა (${sentCount} მიმღებთან)` : (results[0]?.error || 'გაგზავნა ვერ მოხერხდა'),
+    });
+    return res.json({ success: anyOk, ok: anyOk, sent: sentCount, results });
   } catch (err) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, ok: false, error: err.message });
   }
 });
 
 // 2. Telegram ადმინის სატესტო შეტყობინება
-app.post('/telegram/test', checkApiKey, async (req, res) => {
+app.post('/telegram/test', generalApiLimiter, checkApiKey, async (req, res) => {
   try {
     const cfg = await getTelegramConfig();
     const botToken = (req.body?.botToken || cfg?.botToken || '').trim();
     const chatIds = extractChatIds(req.body?.chatIds || cfg?.chatIds || []);
     const text = req.body?.text || '✅ სატესტო შეტყობინება ეკოNail ადმინ-პანელიდან! Telegram ბოტი გამართულად მუშაობს.';
-    if (!botToken || !chatIds.length) return res.status(400).json({ success: false, error: 'მიუთითე Bot Token და მინიმუმ 1 Chat ID' });
+    if (!botToken || !chatIds.length) return res.status(400).json({ success: false, ok: false, error: 'მიუთითე Bot Token და მინიმუმ 1 Chat ID' });
     const results = await sendTelegramMessage(botToken, chatIds, text);
-    return res.json({ success: results.some((r) => r.ok), results });
+    const sentCount = results.filter((r) => r.ok).length;
+    const anyOk = sentCount > 0;
+    return res.json({ success: anyOk, ok: anyOk, sent: sentCount, results });
   } catch (err) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, ok: false, error: err.message });
   }
 });
 
 // 3. Telegram Chat ID-ის ავტო-პოვნა (getUpdates)
-app.post('/telegram/detect-chats', checkApiKey, async (req, res) => {
+app.post('/telegram/detect-chats', generalApiLimiter, checkApiKey, async (req, res) => {
   try {
     const cfg = await getTelegramConfig();
     const botToken = (req.body?.botToken || cfg?.botToken || '').trim();
-    if (!botToken) return res.status(400).json({ success: false, error: 'მიუთითე Bot Token' });
+    if (!botToken) return res.status(400).json({ success: false, ok: false, error: 'მიუთითე Bot Token' });
     const resp = await fetchWithRetry(`https://api.telegram.org/bot${botToken}/getUpdates`, {}, 2, 1500);
     const data = await resp.json();
-    if (!data.ok) return res.status(400).json({ success: false, error: data.description || 'Telegram შეცდომა' });
+    if (!data.ok) return res.status(400).json({ success: false, ok: false, error: data.description || 'Telegram შეცდომა' });
     const seen = new Map();
     for (const u of data.result || []) {
       const c = u.message?.chat || u.callback_query?.message?.chat;
@@ -530,38 +857,91 @@ app.post('/telegram/detect-chats', checkApiKey, async (req, res) => {
         });
       }
     }
-    return res.json({ success: true, chats: [...seen.values()] });
+    return res.json({ success: true, ok: true, chats: [...seen.values()] });
   } catch (err) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, ok: false, error: err.message });
   }
 });
 
-// 4. Brevo იმეილ-შეტყობინება მომხმარებლისთვის
-app.post('/email/notify', checkApiKey, async (req, res) => {
+// 4. Brevo იმეილ-შეტყობინება საჯარო ჯავშნისთვის (ადმინის იმეილები იკითხება სერვერზე, არა ბრაუზერში)
+app.post('/email/booking-notify', emailBookingLimiter, async (req, res) => {
+  try {
+    const { bookingId, target = 'admin', subject, html, text, excludeEmail = '' } = req.body || {};
+    if (!bookingId || !subject || (!html && !text)) {
+      return res.status(400).json({ success: false, ok: false, error: 'სავალდებულოა bookingId, subject და html/text' });
+    }
+
+    const dedupeKey = `email:${target}:${String(bookingId).trim()}`;
+    if (recentBookingNotifyMap.has(dedupeKey)) {
+      return res.json({ success: true, ok: true, skipped: true, reason: 'უკვე გაგზავნილია' });
+    }
+
+    const bookingDoc = await verifyRecentPublicBooking(bookingId);
+    if (!bookingDoc) {
+      return res.status(401).json({ success: false, ok: false, error: 'ჯავშანი ვერ დადასტურდა' });
+    }
+
+    const emailCfg = await getAdminEmailNotificationConfig();
+    if (!emailCfg.enabled) {
+      return res.json({ success: true, ok: true, skipped: true, reason: 'იმეილ შეტყობინებები გამორთულია' });
+    }
+
+    recentBookingNotifyMap.set(dedupeKey, Date.now() + 10 * 60_000);
+
+    if (target === 'customer') {
+      const customerTo = String(bookingDoc.email || bookingDoc.userEmail || '').trim().toLowerCase();
+      if (!customerTo || !customerTo.includes('@')) {
+        return res.json({ success: true, ok: true, skipped: true, reason: 'მომხმარებლის ელ.ფოსტა ცარიელია' });
+      }
+      const result = await sendBrevoEmail({ to: customerTo, subject, html, text });
+      return res.json({ success: true, ok: true, messageId: result.messageId || null });
+    }
+
+    // target === 'admin': resolve admin notification recipients strictly server-side from config/admin_settings
+    const cleanExclude = String(excludeEmail || bookingDoc.email || bookingDoc.userEmail || '').trim().toLowerCase();
+    const recipients = emailCfg.adminEmails.filter((e) => e !== cleanExclude);
+    if (recipients.length === 0) {
+      return res.json({ success: true, ok: true, skipped: true, reason: 'ადმინის მიმღები არ არის მითითებული' });
+    }
+
+    const sent = [];
+    for (const adminTo of recipients) {
+      const result = await sendBrevoEmail({ to: adminTo, subject, html, text });
+      sent.push(result.messageId || null);
+    }
+    return res.json({ success: true, ok: true, sent: sent.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, ok: false, error: err.message });
+  }
+});
+
+// 5. Brevo იმეილ-შეტყობინება ადმინისგან მომხმარებლისთვის
+app.post('/email/notify', generalApiLimiter, checkApiKey, async (req, res) => {
   try {
     const { to, subject, html, text } = req.body || {};
     if (!to || !subject || (!html && !text)) {
-      return res.status(400).json({ success: false, error: 'სავალდებულოა to, subject და html/text' });
+      return res.status(400).json({ success: false, ok: false, error: 'სავალდებულოა to, subject და html/text' });
     }
     const result = await sendBrevoEmail({ to, subject, html, text });
-    return res.json({ success: true, messageId: result.messageId || null });
+    return res.json({ success: true, ok: true, messageId: result.messageId || null });
   } catch (err) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, ok: false, error: err.message });
   }
 });
 
-// 5. Brevo სატესტო იმეილი
-app.post('/email/test', checkApiKey, async (req, res) => {
+// 6. Brevo სატესტო იმეილი
+app.post('/email/test', generalApiLimiter, checkApiKey, async (req, res) => {
   try {
     const to = req.body?.to || process.env.BREVO_SENDER_EMAIL || 'sarkmmg@gmail.com';
     const result = await sendBrevoEmail({
       to,
-      subject: 'ეკოNail — ტესტ შეტყობინება',
-      text: 'ეს არის სატესტო წერილი ეკოNail-ის სერვერიდან. Brevo წარმატებით მუშაობს!'
+      subject: req.body?.subject || 'ეკოNail — ტესტ შეტყობინება',
+      html: req.body?.html || undefined,
+      text: req.body?.text || 'ეს არის სატესტო წერილი ეკოNail-ის სერვერიდან. Brevo წარმატებით მუშაობს!'
     });
-    return res.json({ success: true, to, messageId: result.messageId || null });
+    return res.json({ success: true, ok: true, to, messageId: result.messageId || null });
   } catch (err) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, ok: false, error: err.message });
   }
 });
 
